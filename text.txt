@@ -1,0 +1,910 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Solaris Gauge - AI Powered Solar System Recommendations</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+        // Firebase imports
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db, auth, userId = 'loading...';
+        let selectedPackageId = 'starter'; // Track the currently selected package (or 'custom')
+        let userDailyConsumption = 20; // Default user input for daily usage (kWh)
+        let videoSimulationInterval; // To control the video simulation loop
+
+        // --- Configuration & Data ---
+        const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent`;
+        const SYSTEM_PROMPT = `You are Solaris, an AI energy expert for Solaris Gauge. Your primary goal is to provide accurate, helpful, and concise information about solar power systems, components (panels, inverters, batteries), and installation best practices. When asked for recommendations, use the Google Search tool to find the most current and relevant products, pricing, and links. Always maintain a professional, encouraging, and easy-to-understand tone. Summarize search results clearly and provide a final answer that is easy for a homeowner to understand.`;
+        
+        // Appliance data for the interactive calculator (Wattage is in Watts)
+        const APPLIANCES = [
+            { name: 'Refrigerator (Energy Star)', wattage: 150, emoji: '🧊' },
+            { name: 'LED TV (50")', wattage: 70, emoji: '📺' },
+            { name: 'Laptop Computer', wattage: 50, emoji: '💻' },
+            { name: 'Central AC (Per Hour)', wattage: 3500, emoji: '❄️' },
+            { name: 'Washing Machine (Cycle)', wattage: 500, emoji: '🧺' },
+        ];
+        const GRID_COST_PER_KWH = 0.15; // $/kWh
+
+        // Package data updated with brands and daily energy (kWh)
+        const PACKAGES = [
+            {
+                id: 'starter',
+                name: 'Starter Solar Stream',
+                price: '$12,500',
+                age: 'Small Homes / Apartments',
+                panelCount: 10,
+                panelBrand: 'SunSpark (300W)',
+                battery: '5 kWh (Minimal Backup)',
+                batteryBrand: 'PowerCell S',
+                annualGeneration: 4500, // kWh
+                dailyGeneration: 12.3, // kWh (4500/365)
+                description: 'Ideal for lowering energy bills and providing basic, short-term backup power.'
+            },
+            {
+                id: 'standard',
+                name: 'Standard Solar Surge',
+                price: '$21,000',
+                age: 'Mid-Sized Homes',
+                panelCount: 18,
+                panelBrand: 'SunSpark Pro (400W)',
+                battery: '10 kWh (Moderate Backup)',
+                batteryBrand: 'PowerCell M',
+                annualGeneration: 8000, // kWh
+                dailyGeneration: 21.9, // kWh (8000/365)
+                description: 'The balanced choice for near-net-zero energy and reliable emergency backup.'
+            },
+            {
+                id: 'premium',
+                name: 'Premium Solar Zenith',
+                price: '$38,000',
+                age: 'Large Homes / High Usage',
+                panelCount: 30,
+                panelBrand: 'Apex Solar Max (450W)',
+                battery: '20 kWh (Full Home Backup)',
+                batteryBrand: 'PowerCell L',
+                annualGeneration: 13500, // kWh
+                dailyGeneration: 37.0, // kWh (13500/365)
+                description: 'Achieve true energy independence with maximum generation and battery capacity.'
+            }
+        ];
+        
+        let CUSTOM_PACKAGE = {
+            id: 'custom',
+            name: 'Custom Designed System',
+            price: '$??,???',
+            dailyGeneration: 0,
+            annualGeneration: 0,
+            panelCount: 15,
+            battery: '10 kWh',
+            description: 'Your own unique system configuration.',
+            panelBrand: 'Mixed/Custom',
+            batteryBrand: 'Custom'
+        };
+
+        // Video simulation frames
+        const VIDEO_FRAMES = [
+            { icon: '☀️', title: '1. Harvest Free Power', text: 'Solar panels turn sunlight directly into usable electricity for your home.' },
+            { icon: '📉', title: '2. Cut Utility Costs', text: 'Use your own solar power first, dramatically reducing the amount you buy from the grid.' },
+            { icon: '🔋', title: '3. Store the Surplus', text: 'Battery packs store extra power generated during the day for use at night or during outages.' },
+            { icon: '🌍', title: '4. Protect the Planet', text: 'Using clean solar power reduces your carbon footprint and reliance on fossil fuels.' }
+        ];
+
+        // --- Utility Functions ---
+
+        const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+        async function fetchGeminiWithRetry(payload) {
+            let delay = 1000;
+            const maxRetries = 5;
+            const apiKey = ""; // Canvas will provide this automatically
+
+            for (let i = 0; i < maxRetries; i++) {
+                try {
+                    const response = await fetch(`${API_URL}?key=${apiKey}`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (response.status === 429 && i < maxRetries - 1) {
+                        await sleep(delay);
+                        delay *= 2;
+                        continue;
+                    }
+
+                    if (!response.ok) {
+                        throw new Error(`API call failed with status: ${response.status}`);
+                    }
+
+                    return await response.json();
+                } catch (error) {
+                    console.error("Fetch attempt failed:", error);
+                    if (i === maxRetries - 1) throw error;
+                    await sleep(delay);
+                    delay *= 2;
+                }
+            }
+            throw new Error("Gemini API call failed after multiple retries.");
+        }
+
+        // --- Firebase and Auth Setup ---
+        window.onload = async () => {
+            try {
+                setLogLevel('debug');
+
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                    } else {
+                        userId = crypto.randomUUID();
+                    }
+                    console.log("Firebase Auth Ready. User ID:", userId);
+                    const userIdDisplay = document.getElementById('userIdDisplay');
+                    if(userIdDisplay) userIdDisplay.textContent = `User ID: ${userId}`;
+                });
+
+                // Initialize the consumption input with default value and event listener
+                const consumptionInput = document.getElementById('dailyConsumptionInput');
+                consumptionInput.value = userDailyConsumption;
+                document.getElementById('currentConsumptionDisplay').textContent = `${userDailyConsumption} kWh`;
+                consumptionInput.addEventListener('input', handleConsumptionChange);
+
+                renderPackages();
+                selectPackage('starter'); // Default selection
+
+            } catch (error) {
+                console.error("Firebase Initialization or Auth Failed:", error);
+                document.getElementById('aiChatOutput').innerHTML = '<p class="text-red-500">Error initializing the app. Check console for details.</p>';
+            }
+        };
+
+        // --- Video Modal Logic ---
+
+        function openVideoModal() {
+            document.getElementById('videoModal').classList.remove('hidden');
+            simulateVideo(); // Start the animation
+        }
+
+        function closeVideoModal() {
+            document.getElementById('videoModal').classList.add('hidden');
+            clearInterval(videoSimulationInterval); // Stop the animation
+        }
+
+        let frameIndex = 0;
+        function simulateVideo() {
+            const player = document.getElementById('videoPlayerContent');
+            if (!player) return;
+
+            // Clear any existing interval to prevent duplicates
+            clearInterval(videoSimulationInterval);
+            
+            // Set the interval to transition frames every 3 seconds
+            videoSimulationInterval = setInterval(() => {
+                const frame = VIDEO_FRAMES[frameIndex];
+                
+                player.classList.add('transition-opacity', 'duration-500', 'opacity-0');
+                
+                setTimeout(() => {
+                    player.innerHTML = `
+                        <div class="text-center text-white p-4">
+                            <span class="block text-8xl mb-4">${frame.icon}</span>
+                            <h4 class="text-3xl font-extrabold text-yellow-400">${frame.title}</h4>
+                            <p class="text-xl mt-3 max-w-xl mx-auto">${frame.text}</p>
+                        </div>
+                    `;
+                    player.classList.remove('opacity-0');
+                }, 500); // Wait for fade-out before changing content
+
+                frameIndex = (frameIndex + 1) % VIDEO_FRAMES.length; // Loop back to start
+            }, 3000); // Total cycle time (3s)
+
+            // Immediately display the first frame when opened
+            frameIndex = 0;
+            const initialFrame = VIDEO_FRAMES[frameIndex];
+             player.innerHTML = `
+                <div class="text-center text-white p-4">
+                    <span class="block text-8xl mb-4">${initialFrame.icon}</span>
+                    <h4 class="text-3xl font-extrabold text-yellow-400">${initialFrame.title}</h4>
+                    <p class="text-xl mt-3 max-w-xl mx-auto">${initialFrame.text}</p>
+                </div>
+            `;
+            frameIndex = 1;
+        }
+
+        // --- Custom Design Modal Logic ---
+        function openCustomDesignModal() {
+            document.getElementById('customDesignModal').classList.remove('hidden');
+            
+            // Set up listeners for the customizer inputs
+            const panelInput = document.getElementById('customPanelCount');
+            const batteryInput = document.getElementById('customBatterySize');
+
+            // Initialize displays and calculate
+            document.getElementById('customPanelCountDisplay').textContent = panelInput.value;
+            document.getElementById('customBatterySizeDisplay').textContent = batteryInput.value + ' kWh';
+            calculateCustomSystem();
+
+            panelInput.addEventListener('input', updateCustomizerDisplay);
+            batteryInput.addEventListener('input', updateCustomizerDisplay);
+            
+            // Update the display mirrors inside the visualization area
+            document.getElementById('customPanelCountDisplay2').textContent = panelInput.value;
+            document.getElementById('customBatterySizeDisplay2').textContent = batteryInput.value + ' kWh';
+        }
+
+        function closeCustomDesignModal() {
+            document.getElementById('customDesignModal').classList.add('hidden');
+        }
+        
+        function updateCustomizerDisplay() {
+            const panels = document.getElementById('customPanelCount').value;
+            const battery = document.getElementById('customBatterySize').value;
+            
+            document.getElementById('customPanelCountDisplay').textContent = panels;
+            document.getElementById('customBatterySizeDisplay').textContent = battery + ' kWh';
+
+            document.getElementById('customPanelCountDisplay2').textContent = panels;
+            document.getElementById('customBatterySizeDisplay2').textContent = battery + ' kWh';
+            
+            calculateCustomSystem();
+        }
+
+        function calculateCustomSystem() {
+            const panels = parseInt(document.getElementById('customPanelCount').value);
+            const battery = parseInt(document.getElementById('customBatterySize').value);
+            
+            // System Sizing (Rough Estimates for Demo)
+            // Average panel is 400W. Assume 4.5 kWh/panel annually for a rough estimate
+            const annualGen = panels * 450; 
+            const dailyGen = annualGen / 365;
+
+            // Rough Cost Estimate: ($3.00/W installed for panels + $1000/kWh for storage + base costs)
+            const panelCost = panels * 400 * 3.0; 
+            const batteryCost = battery * 1000; 
+
+            const totalCost = panelCost + batteryCost + 5000; // Added $5k for base equipment/labor
+
+            // Update the custom package object
+            CUSTOM_PACKAGE.panelCount = panels;
+            CUSTOM_PACKAGE.battery = `${battery} kWh`;
+            CUSTOM_PACKAGE.dailyGeneration = dailyGen;
+            CUSTOM_PACKAGE.annualGeneration = annualGen;
+            CUSTOM_PACKAGE.price = `$${(totalCost / 1000).toFixed(1)}k`;
+
+            // Update modal display
+            document.getElementById('customGenDisplay').textContent = dailyGen.toFixed(1) + ' kWh/day';
+            document.getElementById('customCostDisplay').textContent = `$${totalCost.toLocaleString()}`;
+            
+            // Update button text
+            document.getElementById('selectCustomButton').textContent = `Select Custom System (Est. ${CUSTOM_PACKAGE.price})`;
+        }
+
+        function selectCustomPackage() {
+            // Deselect all pre-built packages
+            document.querySelectorAll('.package-card').forEach(card => {
+                card.classList.remove('ring-4', 'ring-blue-400');
+                card.classList.add('hover:shadow-lg');
+            });
+
+            // Manually set state to the custom package
+            selectedPackageId = CUSTOM_PACKAGE.id;
+            
+            // Rerender the main gauges and close modal
+            renderPowerGauge(CUSTOM_PACKAGE);
+            renderApplianceGauge(CUSTOM_PACKAGE);
+            
+            // Update the Buy Now button to reflect the custom system
+            const buyButton = document.getElementById('buyNowButton');
+            buyButton.textContent = `START QUOTE for Custom System (Est. ${CUSTOM_PACKAGE.price})`;
+            buyButton.disabled = false;
+            
+            closeCustomDesignModal();
+        }
+
+        // --- Power Gauge & Simulator Logic ---
+
+        function handleConsumptionChange(e) {
+            // Update the global consumption variable
+            userDailyConsumption = parseFloat(e.target.value) || 0;
+            
+            // Update the slider display text
+            document.getElementById('currentConsumptionDisplay').textContent = `${userDailyConsumption} kWh`;
+            
+            // Re-render the gauges and appliance calculator based on the new consumption
+            const currentPackage = getSelectedPackageData();
+            renderPowerGauge(currentPackage);
+            renderApplianceGauge(currentPackage);
+        }
+
+        function getSelectedPackageData() {
+             return selectedPackageId === 'custom' 
+                ? CUSTOM_PACKAGE 
+                : PACKAGES.find(p => p.id === selectedPackageId);
+        }
+
+        function renderPowerGauge(packageData) {
+            const container = document.getElementById('powerGauge');
+            if (!container) return;
+
+            const dailyGen = packageData.dailyGeneration; // kWh/day (system output)
+            const dailyConsumption = userDailyConsumption; // kWh/day (user input)
+            const netFlow = dailyGen - dailyConsumption; // kWh/day
+
+            let netFlowColor, netFlowLabel, netFlowIcon, dailyCostText, annualSavingsText;
+
+            // Determine Net Flow status and calculate costs
+            const annualGenSavings = packageData.annualGeneration * GRID_COST_PER_KWH;
+            const annualConsumptionCost = dailyConsumption * 365 * GRID_COST_PER_KWH;
+            const netAnnualFinancialImpact = annualGenSavings - annualConsumptionCost;
+
+            if (netFlow > 0.5) {
+                netFlowColor = 'text-green-400 border-green-400 bg-green-900/30';
+                netFlowLabel = 'Energy SURPLUS (Earning)';
+                netFlowIcon = '⬆️';
+                dailyCostText = `Daily Profit: $${(netFlow * GRID_COST_PER_KWH).toFixed(2)}`;
+                annualSavingsText = `Est. Annual Profit: $${(netAnnualFinancialImpact).toFixed(2)}`;
+            } else if (netFlow < -0.5) {
+                netFlowColor = 'text-red-400 border-red-400 bg-red-900/30';
+                netFlowLabel = 'Energy DEFICIT (Paying Grid)';
+                netFlowIcon = '⬇️';
+                // Savings is max generation benefit minus the cost of energy still pulled from the grid
+                dailyCostText = `Daily Cost: $${(Math.abs(netFlow) * GRID_COST_PER_KWH).toFixed(2)}`;
+                annualSavingsText = `Est. Annual Savings: $${(annualGenSavings).toFixed(2)} (${(netAnnualFinancialImpact).toFixed(2)})`;
+            } else {
+                netFlowColor = 'text-yellow-400 border-yellow-400 bg-yellow-900/30';
+                netFlowLabel = 'Near NET ZERO';
+                netFlowIcon = '↔️';
+                dailyCostText = `Daily Cost: $${(Math.abs(netFlow) * GRID_COST_PER_KWH).toFixed(2)}`;
+                annualSavingsText = `Est. Annual Savings: $${(netAnnualFinancialImpact).toFixed(2)}`;
+            }
+
+            const annualSavingsCard = `
+                <div class="p-8 w-full rounded-xl border-4 border-blue-500 bg-blue-900/30 shadow-xl transition duration-300 hover:scale-[1.02] cursor-pointer">
+                    <span class="text-6xl mb-2 block text-center">💵</span>
+                    <p class="text-lg font-semibold text-gray-200 uppercase tracking-widest text-center">Financial Impact</p>
+                    <p class="text-5xl font-extrabold text-blue-400 mt-2 text-center">${netAnnualFinancialImpact >= 0 ? '$' : '-$'}${Math.abs(netAnnualFinancialImpact).toFixed(2)}</p>
+                    <p class="text-sm text-gray-400 mt-2 text-center">Estimated Net Annual ${netAnnualFinancialImpact >= 0 ? 'Benefit' : 'Cost'}</p>
+                </div>
+            `;
+            
+            const buyButtonText = selectedPackageId === 'custom' 
+                ? `START QUOTE for Custom System (Est. ${packageData.price})`
+                : `BUY NOW: ${packageData.name}`;
+
+            container.innerHTML = `
+                <div class="flex flex-col space-y-6 md:space-y-0 md:flex-row md:space-x-4 justify-around items-center w-full">
+                    <!-- Net Power Flow Card (The primary Gauge) -->
+                    <div class="flex flex-col items-center justify-center p-8 w-full max-w-sm rounded-xl border-4 ${netFlowColor} shadow-xl transition duration-300 hover:scale-[1.02] cursor-pointer">
+                        <span class="text-6xl mb-2">${netFlowIcon}</span>
+                        <p class="text-lg font-semibold text-gray-200 uppercase tracking-widest">Net Energy Flow</p>
+                        <p class="text-5xl font-extrabold mt-2 ${netFlowColor.split(' ')[0]}">${Math.abs(netFlow).toFixed(1)} kWh</p>
+                        <p class="text-sm font-bold mt-2 text-center text-gray-300">${netFlowLabel}</p>
+                        <p class="text-sm font-bold mt-2 text-center ${netFlowColor.split(' ')[0]}">${dailyCostText}</p>
+                    </div>
+
+                    <!-- Annual Savings Card -->
+                    ${annualSavingsCard}
+                </div>
+
+                <!-- Buy Now Button -->
+                <button onclick="handleBuyNow('${packageData.name}', '${packageData.price}')"
+                    class="mt-8 px-10 py-4 bg-green-600 hover:bg-green-700 text-white text-xl font-bold rounded-xl shadow-xl transition duration-300 transform hover:scale-[1.05] w-full md:w-1/2 mx-auto disabled:opacity-50"
+                    id="buyNowButton">
+                    ${buyButtonText}
+                </button>
+            `;
+        }
+
+        function handleBuyNow(packageName, packagePrice) {
+            // For a real-world app, this would redirect to a checkout page or CRM form.
+            const button = document.getElementById('buyNowButton');
+            button.textContent = `Quote Request Submitted for ${packageName}!`;
+            button.disabled = true;
+
+            // In a real app, you would track the order here, perhaps in Firestore.
+            console.log(`User initiated purchase/quote for: ${packageName} at ${packagePrice}.`);
+        }
+
+        function selectPackage(packageId) {
+            selectedPackageId = packageId;
+            const packageData = PACKAGES.find(p => p.id === packageId);
+            
+            // 1. Highlight the card
+            document.querySelectorAll('.package-card').forEach(card => {
+                card.classList.remove('ring-4', 'ring-blue-400');
+                card.classList.add('hover:shadow-lg');
+            });
+            document.getElementById(`card-${packageId}`).classList.add('ring-4', 'ring-blue-400');
+            document.getElementById(`card-${packageId}`).classList.remove('hover:shadow-lg');
+
+            // 2. Update the Power Gauge and Buy Now button
+            renderPowerGauge(packageData);
+            
+            // 3. Update the appliance gauge
+            renderApplianceGauge(packageData);
+        }
+
+        // --- UI Rendering ---
+
+        function renderPackages() {
+            const container = document.getElementById('packagesContainer');
+            if (!container) return;
+
+            container.innerHTML = PACKAGES.map(p => `
+                <div id="card-${p.id}" onclick="selectPackage('${p.id}')"
+                    class="package-card bg-gray-800 p-6 rounded-xl shadow-2xl cursor-pointer transition duration-300 hover:shadow-blue-500/50 hover:scale-[1.01] border border-gray-700
+                    ${p.id === 'starter' ? 'ring-4 ring-blue-400' : 'hover:shadow-lg'}">
+                    <div class="flex items-center space-x-3 mb-4">
+                        <span class="text-3xl">⚡</span>
+                        <h3 class="text-xl font-bold text-white">${p.name}</h3>
+                    </div>
+                    <p class="text-3xl font-extrabold text-blue-400 mb-2">${p.price}</p>
+                    <p class="text-sm text-gray-400 mb-4">${p.age}</p>
+                    <p class="text-gray-300 italic mb-4">${p.description}</p>
+                    <ul class="space-y-3 text-gray-200">
+                        <li class="flex items-start">
+                            <span class="w-6 h-6 text-yellow-400 mr-2 text-xl">☀️</span> 
+                            <div>
+                                <strong class="text-white">Panels: ${p.panelCount} units</strong>
+                                <p class="text-sm text-gray-400">${p.panelBrand}</p>
+                            </div>
+                        </li>
+                        <li class="flex items-start">
+                            <span class="w-6 h-6 text-green-400 mr-2 text-xl">🔋</span> 
+                            <div>
+                                <strong class="text-white">Battery: ${p.battery}</strong>
+                                <p class="text-sm text-gray-400">${p.batteryBrand}</p>
+                            </div>
+                        </li>
+                        <li class="flex items-start">
+                            <span class="w-6 h-6 text-blue-400 mr-2 text-xl">⚡</span> 
+                            <div>
+                                <strong class="text-white">Est. Daily Generation:</strong>
+                                <p class="text-sm text-gray-400">${p.dailyGeneration.toFixed(1)} kWh/day</p>
+                            </div>
+                        </li>
+                    </ul>
+                </div>
+            `).join('');
+        }
+
+        function renderApplianceGauge(packageData) {
+            const container = document.getElementById('applianceGaugeContent');
+            if (!container) return;
+
+            const dailyKWh = packageData.dailyGeneration;
+            
+            const listHtml = APPLIANCES.map(appliance => {
+                // Calculation: (dailyKWh * 1000 W/kW) / appliance wattage = hours of use
+                const hours = (dailyKWh * 1000) / appliance.wattage;
+                
+                const hoursText = hours >= 24 ? 'Runs Continuously' : `${hours.toFixed(1)} hours`;
+                
+                // Use a simple bar to represent hours out of 24
+                const barWidth = Math.min(100, (hours / 24) * 100).toFixed(0);
+
+                return `
+                    <li class="p-3 bg-gray-900 rounded-lg border border-gray-700 shadow-md">
+                        <div class="flex justify-between items-center mb-1">
+                            <span class="font-semibold text-white flex items-center">${appliance.emoji} ${appliance.name}</span>
+                            <span class="text-sm text-gray-400">${appliance.wattage.toLocaleString()}W</span>
+                        </div>
+                        <div class="w-full bg-gray-700 rounded-full h-2.5">
+                            <div class="bg-green-500 h-2.5 rounded-full" style="width: ${barWidth}%;"></div>
+                        </div>
+                        <p class="text-xs text-blue-400 mt-1">Can run for: ${hoursText}</p>
+                    </li>
+                `;
+            }).join('');
+
+            container.innerHTML = `
+                <p class="text-lg font-semibold mb-4 text-center">The **${packageData.name}** generates **~${dailyKWh.toFixed(1)} kWh** per day.</p>
+                <ul class="space-y-3">
+                    ${listHtml}
+                </ul>
+                <div class="mt-6 p-4 bg-gray-700 rounded-lg text-center">
+                    <p class="text-sm text-gray-300">This calculation is an estimate based on average daily solar production for the package.</p>
+                </div>
+            `;
+        }
+
+
+        // --- Gemini AI Logic ---
+
+        document.getElementById('aiChatForm').addEventListener('submit', handleAIChat);
+
+        async function handleAIChat(e) {
+            e.preventDefault();
+            const inputField = document.getElementById('aiChatInput');
+            const outputDiv = document.getElementById('aiChatOutput');
+            const sendButton = document.getElementById('aiChatSend');
+            const query = inputField.value.trim();
+
+            if (!query) return;
+
+            // Display user message
+            const userMessage = `<div class="flex justify-end mb-4"><div class="bg-blue-600 text-white p-3 rounded-xl rounded-br-none max-w-xs md:max-w-md shadow-lg">${query}</div></div>`;
+            outputDiv.innerHTML += userMessage;
+            outputDiv.scrollTop = outputDiv.scrollHeight;
+
+            // Show loading state
+            sendButton.disabled = true;
+            sendButton.innerHTML = `<svg class="animate-spin h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>`;
+            inputField.value = '';
+
+            const aiLoadingMessage = document.createElement('div');
+            aiLoadingMessage.classList.add('flex', 'justify-start', 'mb-4', 'ai-response-block');
+            aiLoadingMessage.innerHTML = `<div class="bg-gray-700 text-gray-300 p-3 rounded-xl rounded-tl-none max-w-xs md:max-w-md shadow-lg flex items-center">
+                <span class="dot-flashing"></span>
+            </div>`;
+            outputDiv.appendChild(aiLoadingMessage);
+            outputDiv.scrollTop = outputDiv.scrollHeight;
+
+            const payload = {
+                contents: [{ parts: [{ text: query }] }],
+                tools: [{ "google_search": {} }], // Enable grounding
+                systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+            };
+
+            try {
+                const result = await fetchGeminiWithRetry(payload);
+                const candidate = result.candidates?.[0];
+                let responseText = 'Sorry, I could not process that request.';
+                let sourcesHtml = '';
+
+                if (candidate && candidate.content?.parts?.[0]?.text) {
+                    responseText = candidate.content.parts[0].text;
+
+                    // Extract and format grounding sources
+                    const groundingMetadata = candidate.groundingMetadata;
+                    if (groundingMetadata && groundingMetadata.groundingAttributions) {
+                        const sources = groundingMetadata.groundingAttributions
+                            .map(attr => ({
+                                uri: attr.web?.uri,
+                                title: attr.web?.title,
+                            }))
+                            .filter(source => source.uri && source.title)
+                            .slice(0, 3); // Limit to 3 sources
+
+                        if (sources.length > 0) {
+                            sourcesHtml = '<div class="mt-2 pt-2 border-t border-gray-600 text-xs text-gray-400">Sources: ' +
+                                sources.map((s, i) =>
+                                    `<a href="${s.uri}" target="_blank" class="text-blue-400 hover:text-blue-300 truncate block">${s.title}</a>`
+                                ).join('') + '</div>';
+                        }
+                    }
+                }
+
+                // Update the AI's response block
+                aiLoadingMessage.innerHTML = `<div class="bg-gray-700 text-white p-3 rounded-xl rounded-tl-none max-w-xs md:max-w-md shadow-lg">
+                    ${responseText.replace(/\n/g, '<br>')}
+                    ${sourcesHtml}
+                </div>`;
+                outputDiv.scrollTop = outputDiv.scrollHeight;
+
+
+            } catch (error) {
+                console.error("Gemini AI Request Error:", error);
+                aiLoadingMessage.innerHTML = `<div class="bg-red-800 text-white p-3 rounded-xl rounded-tl-none max-w-xs md:max-w-md shadow-lg">
+                    <p>Error: Could not connect to Solaris AI. Please try again.</p>
+                </div>`;
+            } finally {
+                // Reset loading state
+                sendButton.disabled = false;
+                sendButton.innerHTML = 'Send';
+            }
+        }
+
+        // Export functions to the global scope for use in inline HTML
+        window.selectPackage = selectPackage;
+        window.handleBuyNow = handleBuyNow;
+        window.openCustomDesignModal = openCustomDesignModal;
+        window.closeCustomDesignModal = closeCustomDesignModal;
+        window.selectCustomPackage = selectCustomPackage;
+        window.updateCustomizerDisplay = updateCustomizerDisplay;
+        window.openVideoModal = openVideoModal;
+        window.closeVideoModal = closeVideoModal;
+
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+        .dot-flashing {
+            position: relative;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: #9CA3AF;
+            color: #9CA3AF;
+            animation: dot-flashing 1s infinite linear alternate;
+            animation-delay: 0s;
+        }
+        .dot-flashing::before, .dot-flashing::after {
+            content: '';
+            display: inline-block;
+            position: absolute;
+            top: 0;
+        }
+        .dot-flashing::before {
+            left: -15px;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: #9CA3AF;
+            color: #9CA3AF;
+            animation: dot-flashing 1s infinite alternate;
+            animation-delay: 0s;
+        }
+        .dot-flashing::after {
+            left: 15px;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: #9CA3AF;
+            color: #9CA3AF;
+            animation: dot-flashing 1s infinite alternate;
+            animation-delay: 0.2s;
+        }
+        @keyframes dot-flashing {
+            0% { background-color: #F3F4F6; }
+            50%, 100% { background-color: #9CA3AF; }
+        }
+        /* Custom styling for the input range for a cleaner look */
+        input[type=range] {
+            -webkit-appearance: none;
+            width: 100%;
+            height: 10px;
+            background: #4B5563; /* gray-600 */
+            border-radius: 5px;
+            outline: none;
+            margin-top: 10px;
+        }
+        input[type=range]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background: #3B82F6; /* blue-500 */
+            cursor: pointer;
+            box-shadow: 0 0 2px rgba(0, 0, 0, 0.5);
+        }
+        input[type=range]::-moz-range-thumb {
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background: #3B82F6;
+            cursor: pointer;
+        }
+        /* Simple animation for the simulated video */
+        .fade-in-out {
+            animation: fade-in-out 3s infinite;
+        }
+        @keyframes fade-in-out {
+            0%, 100% { opacity: 1; }
+            45%, 55% { opacity: 0; }
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-white min-h-screen">
+
+    <!-- Header -->
+    <header class="bg-gray-800 shadow-md sticky top-0 z-10">
+        <div class="max-w-7xl mx-auto p-4 flex justify-between items-center">
+            <h1 class="text-3xl font-extrabold text-blue-400">Solaris Gauge by Chad Clement’s</h1>
+            <div id="userIdDisplay" class="text-xs text-gray-500 truncate">User ID: loading...</div>
+        </div>
+    </header>
+
+    <main class="max-w-7xl mx-auto px-4 py-8">
+
+        <!-- Hero Section -->
+        <section class="text-center mb-12">
+            <h2 class="text-4xl md:text-5xl font-extrabold mb-4">Your Path to Energy Independence</h2>
+            <p class="text-gray-400 max-w-3xl mx-auto text-lg">Harness the sun with confidence. Use our AI expert to get personalized advice and explore our premium solar packages.</p>
+        </section>
+
+        <!-- Feature Buttons -->
+        <section class="mb-12 flex flex-col sm:flex-row gap-4 justify-center">
+            <button onclick="openVideoModal()"
+                class="px-8 py-3 bg-yellow-600 hover:bg-yellow-700 text-white text-lg font-bold rounded-xl shadow-lg transition duration-300 transform hover:scale-[1.05]">
+                <span class="text-2xl mr-2">▶️</span> Watch Video Explanation
+            </button>
+            <button onclick="openCustomDesignModal()"
+                class="px-8 py-3 bg-purple-600 hover:bg-purple-700 text-white text-lg font-bold rounded-xl shadow-lg transition duration-300 transform hover:scale-[1.05]">
+                <span class="text-2xl mr-2">🏠</span> Design Your System
+            </button>
+        </section>
+
+        <!-- AI Chat Section -->
+        <section class="mb-12 bg-gray-800 p-6 rounded-xl shadow-2xl border border-gray-700">
+            <h3 class="text-2xl font-bold text-green-400 mb-4 flex items-center">
+                <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 11h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v2a2 2 0 002 2zm1 0a2 2 0 012 2v2a2 2 0 01-2 2H8a2 2 0 01-2-2v-2a2 2 0 012-2h1z"></path></svg>
+                Solaris AI Assistant
+            </h3>
+            <!-- Chat Window -->
+            <div id="aiChatOutput" class="h-80 overflow-y-auto p-4 bg-gray-900 rounded-lg mb-4 space-y-4 border border-gray-700">
+                <div class="flex justify-start mb-4">
+                    <div class="bg-gray-700 text-white p-3 rounded-xl rounded-tl-none max-w-xs md:max-w-md shadow-lg">
+                        Hello! I'm Solaris, your AI energy expert. Ask me anything about solar systems, components, or recommendations for your home!
+                    </div>
+                </div>
+            </div>
+
+            <!-- Chat Input Form -->
+            <form id="aiChatForm" class="flex">
+                <input type="text" id="aiChatInput" placeholder="e.g., What are the best solar panels of 2025?"
+                    class="flex-grow bg-gray-900 text-white p-3 rounded-l-lg border border-gray-700 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none" required>
+                <button type="submit" id="aiChatSend"
+                    class="bg-blue-600 hover:bg-blue-700 text-white p-3 rounded-r-lg font-semibold transition duration-200 shadow-md disabled:opacity-50 disabled:cursor-not-allowed">
+                    Send
+                </button>
+            </form>
+        </section>
+
+        <!-- Packages Section -->
+        <section class="mb-12">
+            <h3 class="text-3xl font-bold text-center mb-8">Our Prebuilt Solar Packages</h3>
+            <div id="packagesContainer" class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                <!-- Packages will be rendered here by JS -->
+            </div>
+        </section>
+        
+        <!-- Interactive Gauge Section -->
+        <section class="mb-12">
+            <h3 class="text-3xl font-bold text-center mb-8">Interactive Energy & Savings Gauges</h3>
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+
+                <!-- 1. Power Flow Gauge & Simulator -->
+                <div class="bg-gray-800 p-6 rounded-xl shadow-2xl border border-gray-700 h-full flex flex-col justify-between">
+                    <h4 class="text-2xl font-bold mb-6 text-center text-blue-400">Live Power Flow Gauge & Simulator</h4>
+                    
+                    <!-- Consumption Input Slider (Easy for all users) -->
+                    <div class="mb-8">
+                        <label for="dailyConsumptionInput" class="block text-lg font-semibold mb-2">
+                            <span class="text-yellow-400">1. Simulate Your Daily Usage:</span> <span id="currentConsumptionDisplay" class="text-white text-2xl font-extrabold float-right">20 kWh</span>
+                        </label>
+                        <input type="range" id="dailyConsumptionInput" min="0" max="60" step="1" value="20" class="w-full">
+                        <p class="text-sm text-gray-500 mt-1 flex justify-between"><span>Low Usage (0 kWh)</span><span>High Usage (60 kWh)</span></p>
+                    </div>
+
+                    <!-- Gauge Display and Buy Button -->
+                    <div id="powerGauge" class="flex flex-col space-y-6 justify-around items-center flex-grow">
+                        <!-- Gauge content and Buy Button rendered by JS -->
+                    </div>
+                </div>
+
+                <!-- 2. Appliance Gauge -->
+                <div class="bg-gray-800 p-6 rounded-xl shadow-2xl border border-gray-700">
+                    <h4 class="text-2xl font-bold mb-4 text-center text-yellow-400">Daily Appliance Usage Gauge</h4>
+                    <p class="text-gray-400 text-sm mb-4 text-center">See how long your **selected package** can power common appliances.</p>
+                    <div id="applianceGaugeContent">
+                        <!-- Appliance usage data will be rendered here by JS -->
+                    </div>
+                </div>
+            </div>
+        </section>
+
+    </main>
+
+    <!-- Footer -->
+    <footer class="bg-gray-800 p-4 text-center text-gray-400">
+        &copy; 2025 Solaris Gauge by Chad Clement’s. Powered by modern solar technology and the Gemini API.
+    </footer>
+
+    <!-- Video Explanation Modal -->
+    <div id="videoModal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-90 z-50 flex items-center justify-center p-4">
+        <div class="bg-gray-800 rounded-xl max-w-4xl w-full p-8 shadow-2xl border border-gray-700">
+            <div class="flex justify-between items-center mb-6">
+                <h3 class="text-3xl font-extrabold text-yellow-400">Quick Guide: Solar Impact</h3>
+                <button onclick="closeVideoModal()" class="text-white hover:text-red-500 text-3xl font-bold">&times;</button>
+            </div>
+            
+            <!-- Dynamic Video Player Content (Simulated) -->
+            <div class="aspect-video bg-gray-900 rounded-lg flex items-center justify-center mb-6 border-4 border-yellow-400 relative overflow-hidden">
+                <div id="videoPlayerContent" class="transition duration-500">
+                    <!-- Content cycles via simulateVideo() -->
+                </div>
+            </div>
+
+            <div class="space-y-4 text-gray-300">
+                <p class="text-lg text-center font-semibold text-white">This simple animation illustrates the core benefits of going solar in four quick steps.</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- Custom System Designer Modal (House and Grid Setup) -->
+    <div id="customDesignModal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-90 z-50 flex items-center justify-center p-4">
+        <div class="bg-gray-800 rounded-xl max-w-5xl w-full p-8 shadow-2xl border border-gray-700 h-[90vh] overflow-y-auto">
+            <div class="flex justify-between items-center mb-6 border-b border-gray-700 pb-4">
+                <h3 class="text-3xl font-extrabold text-purple-400 flex items-center"><span class="mr-3">🏠</span> Fully Customizable System Design</h3>
+                <button onclick="closeCustomDesignModal()" class="text-white hover:text-red-500 text-3xl font-bold">&times;</button>
+            </div>
+            
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                
+                <!-- 1. Customization Inputs -->
+                <div class="lg:col-span-2 space-y-8 p-4 bg-gray-900 rounded-lg border border-gray-700">
+                    <h4 class="text-2xl font-bold text-yellow-400 border-b border-gray-700 pb-3">Adjust System Components</h4>
+
+                    <!-- Panel Count Slider -->
+                    <div>
+                        <label for="customPanelCount" class="block text-xl font-semibold mb-2">
+                            Solar Panels: <span id="customPanelCountDisplay" class="text-white text-2xl font-extrabold float-right">15</span> Units
+                        </label>
+                        <input type="range" id="customPanelCount" min="5" max="50" step="1" value="15" class="w-full">
+                        <p class="text-sm text-gray-500 mt-1 flex justify-between"><span>Small Array</span><span>Large Array</span></p>
+                    </div>
+
+                    <!-- Battery Size Slider -->
+                    <div>
+                        <label for="customBatterySize" class="block text-xl font-semibold mb-2">
+                            Battery Storage: <span id="customBatterySizeDisplay" class="text-white text-2xl font-extrabold float-right">10 kWh</span>
+                        </label>
+                        <input type="range" id="customBatterySize" min="0" max="30" step="5" value="10" class="w-full">
+                        <p class="text-sm text-gray-500 mt-1 flex justify-between"><span>No Backup (0 kWh)</span><span>Whole Home Backup (30 kWh)</span></p>
+                    </div>
+
+                    <div class="mt-8">
+                         <h4 class="text-2xl font-bold text-green-400 border-b border-gray-700 pb-3">System Visualization</h4>
+                         <div class="p-6 bg-gray-700 rounded-lg text-center text-gray-300">
+                             
+                            <p class="mt-3">Imagine this is your custom setup, flowing power from your **<span id="customPanelCountDisplay2" class="text-white font-bold">15</span> Panels** to your **<span id="customBatterySizeDisplay2" class="text-white font-bold">10 kWh</span> Battery**.</p>
+                            <p class="text-sm mt-2 text-red-300">Note: This is a static visualization. Use the sliders above to adjust your components!</p>
+                         </div>
+                    </div>
+                </div>
+
+                <!-- 2. Calculated Summary -->
+                <div class="lg:col-span-1 bg-gray-900 p-6 rounded-lg border border-gray-700 flex flex-col justify-between">
+                    <div>
+                        <h4 class="text-2xl font-bold text-blue-400 mb-4">Calculated Impact</h4>
+                        <div class="space-y-4">
+                            <div class="bg-gray-800 p-4 rounded-lg">
+                                <p class="text-gray-400">Est. Daily Generation</p>
+                                <p id="customGenDisplay" class="text-4xl font-extrabold text-green-400">0 kWh/day</p>
+                            </div>
+                            <div class="bg-gray-800 p-4 rounded-lg">
+                                <p class="text-gray-400">Total Estimated Cost</p>
+                                <p id="customCostDisplay" class="text-4xl font-extrabold text-blue-400">$0</p>
+                            </div>
+                            <div class="bg-gray-800 p-4 rounded-lg">
+                                <p class="text-gray-400">Recommended for</p>
+                                <p class="text-xl font-bold text-white">Matching your specific usage needs!</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Action Button -->
+                    <button id="selectCustomButton" onclick="selectCustomPackage()"
+                        class="mt-8 w-full px-8 py-4 bg-green-600 hover:bg-green-700 text-white text-xl font-bold rounded-xl transition duration-300 transform hover:scale-[1.02]">
+                        Select Custom System (Est. $??,???)
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
+
